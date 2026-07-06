@@ -14,6 +14,20 @@ class BungieClient:
 
     async def get_manifest(self) -> dict:
         return await self._request("GET", "/Destiny2/Manifest/")
+    
+    async def search_player_by_bungie_name(
+        self,
+        display_name: str,
+        display_name_code: int,
+        membership_type: int = -1,
+    ) -> dict:
+        payload = {
+            "displayName": display_name,
+            "displayNameCode": display_name_code,
+        }
+
+        path = f"/Destiny2/SearchDestinyPlayerByBungieName/{membership_type}/"
+        return await self._request("POST", path, json=payload)
 
     async def _request(self, method: str, path: str, **kwargs) -> dict:
         if not self.api_key:
