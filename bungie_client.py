@@ -29,6 +29,15 @@ class BungieClient:
         path = f"/Destiny2/SearchDestinyPlayerByBungieName/{membership_type}/"
         return await self._request("POST", path, json=payload)
 
+    async def get_profile(
+        self,
+        membership_type: int,
+        membership_id: str,
+        components: str = "100,200",
+    ) -> dict:
+        path = f"/Destiny2/{membership_type}/Profile/{membership_id}/?components={components}"
+        return await self._request("GET", path)
+    
     async def _request(self, method: str, path: str, **kwargs) -> dict:
         if not self.api_key:
             raise BungieAPIError("Bungie API Key 未配置。")
@@ -44,10 +53,21 @@ class BungieClient:
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.request(method, url, headers=headers, **kwargs) as response:
                 if response.status >= 400:
-                    text = await response.text()
-                    raise BungieAPIError(f"Bungie API HTTP {response.status}: {text}")
+                   try:
+                       data = await response.json()
+                   except Exception:
+                       text = await response.text()
+                       raise BungieAPIError(f"Bungie API HTTP {response.status}: {text}")
 
-                data = await response.json()
+                   error_status = data.get("ErrorStatus", "Unknown")
+                   message = data.get("Message", "")
+
+                if error_status == "SystemDisabled":
+                   raise BungieAPIError("Bungie 正在维护，暂时无法查询。")
+
+                raise BungieAPIError(f"Bungie API HTTP {response.status}: {error_status} {message}")
+            
+            data = await response.json()
 
         error_code = data.get("ErrorCode")
         if error_code != 1:
