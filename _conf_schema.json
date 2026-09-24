@@ -1,20 +1,14 @@
 {
   "api_key": {
-    "description": "Bungie API Key。请在 Bungie.net Application 页面创建应用后获取。",
+    "description": "Bungie API Key",
     "type": "string",
     "default": "",
-    "hint": "不要把 API Key 发到群里，也不要提交到 Git 仓库。"
+    "hint": "在 Bungie.net Application 页面创建应用后获取。请勿发送到群聊或提交到仓库。"
   },
-  "locale": {
-    "description": "Bungie Manifest 语言。",
-    "type": "string",
-    "default": "zh-chs",
-    "hint": "常用值：zh-chs、en。"
-  },
-  "use_image": {
-    "description": "长文本结果是否优先转图片发送。",
-    "type": "bool",
-    "default": true,
-    "hint": "开启后，后续长查询结果会尝试使用 AstrBot 的文字转图片能力。"
+  "timeout": {
+    "description": "API 请求超时（秒）",
+    "type": "int",
+    "default": 15,
+    "hint": "建议保持在 10 到 30 秒之间。"
   }
 }

@@ -1,428 +1,147 @@
-from astrbot.api import AstrBotConfig
-from astrbot.api.event import filter, AstrMessageEvent
-from astrbot.api.star import Context, Star, register
+from astrbot.api import AstrBotConfig, logger
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.star import Context, Star, StarTools, register
 
-from .bungie_client import BungieAPIError, BungieClient
-from .intent_parser import parse_intent
-from .storage import JsonStorage
+from .bungie_client import BungieClient
+from .errors import DestinyError
+from .formatter import (
+    format_account_list,
+    format_career,
+    format_profile,
+    format_status,
+)
+from .services import DestinyService
+from .storage import JsonBindingRepository
 
-MEMBERSHIP_TYPE_NAMES = {
-    1: "Xbox",
-    2: "PlayStation",
-    3: "Steam",
-    4: "Blizzard",
-    5: "Stadia",
-    6: "Epic Games",
-    10: "Demon",
-    254: "Bungie",
-}
+HELP_TEXT = """Destiny 2 查询助手
 
-CLASS_TYPE_NAMES = {
-    0: "泰坦",
-    1: "猎人",
-    2: "术士",
-    3: "未知职业",
-}
-
-RACE_TYPE_NAMES = {
-    0: "人类",
-    1: "觉醒者",
-    2: "Exo",
-    3: "未知种族",
-}
-
-GENDER_TYPE_NAMES = {
-    0: "男性",
-    1: "女性",
-    2: "未知性别",
-}
+/d2 status - 检查配置与 Bungie API
+/d2 search 玩家名#编号 - 搜索玩家
+/d2 bind 玩家名#编号 - 绑定自己的账号
+/d2 unbind - 解除绑定
+/d2 profile [玩家名#编号] - 查看角色资料；不填则查询自己
+/d2 career [玩家名#编号] - 查看生涯时长；不填则查询自己
+/d2 help - 显示本帮助"""
 
 
 @register(
     "astrbot_plugin_destiny2",
     "yaochien",
-    "Destiny 2 / Bungie natural language query plugin for AstrBot.",
-    "0.1.0",
+    "Destiny 2 玩家资料与生涯查询助手",
+    "1.0.0",
 )
 class Destiny2Plugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
-        self.config = config
-        self.storage = JsonStorage("data/plugins/astrbot-plugin-destiny2/bindings.json")
-    def _parse_bungie_name(self, bungie_name: str):
-          bungie_name = bungie_name.strip().replace("＃", "#")
-
-          if "#" not in bungie_name:
-            raise ValueError("BungieName 格式应为：名字#数字")
-
-          display_name, display_name_code_text = bungie_name.rsplit("#", 1)
-          display_name = display_name.strip()
-          display_name_code_text = display_name_code_text.strip()
-
-          if not display_name:
-            raise ValueError("名字不能为空。")
-
-          if not display_name_code_text.isdigit():
-            raise ValueError("# 后面必须是数字。")
-
-          return display_name, int(display_name_code_text)
-
-    @filter.command("d2ping")
-    async def d2ping(self, event: AstrMessageEvent):
-        yield event.plain_result("Destiny2 插件已加载。")
-
-    @filter.command("d2config")
-    async def d2config(self, event: AstrMessageEvent):
-        api_key = self.config.get("api_key", "")
-        locale = self.config.get("locale", "zh-chs")
-        use_image = self.config.get("use_image", True)
-
-        if api_key:
-            masked_key = api_key[:4] + "..." + api_key[-4:]
-            api_key_status = f"已填写：{masked_key}"
-        else:
-            api_key_status = "未填写"
-
-        result = (
-            "Destiny2 插件配置：\n"
-            f"API Key：{api_key_status}\n"
-            f"语言：{locale}\n"
-            f"长文本转图片：{use_image}"
+        self.config = config or {}
+        try:
+            timeout = int(self.config.get("timeout", 15))
+        except (TypeError, ValueError):
+            timeout = 15
+        self.client = BungieClient(
+            api_key=str(self.config.get("api_key", "")).strip(),
+            timeout=timeout,
         )
+        data_dir = StarTools.get_data_dir("astrbot_plugin_destiny2")
+        repository = JsonBindingRepository(data_dir / "bindings.json")
+        self.service = DestinyService(self.client, repository)
 
-        yield event.plain_result(result)
+    @filter.command_group("d2")
+    def d2(self):
+        """Destiny 2 查询助手。"""
+        pass
 
-    @filter.command("d2api")
-    async def d2api(self, event: AstrMessageEvent):
-        api_key = self.config.get("api_key", "")
-        client = BungieClient(api_key=api_key)
+    @d2.command("help")
+    async def d2_help(self, event: AstrMessageEvent):
+        """显示 Destiny 2 插件帮助。"""
+        yield event.plain_result(HELP_TEXT)
 
-        try:
-            data = await client.get_manifest()
-        except BungieAPIError as error:
-            yield event.plain_result(f"Bungie API 测试失败：{error}")
+    @d2.command("status")
+    async def d2_status(self, event: AstrMessageEvent):
+        """检查 Bungie API 配置和连接状态。"""
+        if not self.client.api_key:
+            yield event.plain_result("Bungie API Key 尚未配置，请先在插件配置中填写。")
             return
-
-        response = data.get("Response", {})
-        version = response.get("version", "未知版本")
-        error_status = data.get("ErrorStatus", "Unknown")
-
-        result = (
-            "Bungie API 测试成功。\n"
-            f"状态：{error_status}\n"
-            f"Manifest 版本：{version}"
-        )
-
-        yield event.plain_result(result)
-
-    @filter.command("d2player")
-    async def d2player(self, event: AstrMessageEvent):
-        raw_message = event.message_str.strip()
-        parts = raw_message.split(maxsplit=1)
-
-        if len(parts) < 2:
-            yield event.plain_result("用法：/d2player 玩家名#数字")
-            return
-
-        bungie_name = parts[1].strip()
-
         try:
-            display_name, display_name_code = self._parse_bungie_name(bungie_name)
-        except ValueError as error:
-            yield event.plain_result(f"格式不对：{error}")
-            return
+            version = await self.service.check_api()
+            yield event.plain_result(format_status(version))
+        except DestinyError as error:
+            yield event.plain_result(f"连接检查失败：{error}")
+        except Exception:
+            logger.exception("Destiny 2 status check failed unexpectedly")
+            yield event.plain_result("连接检查失败：插件遇到了未预期的错误，请查看 AstrBot 日志。")
 
-        api_key = self.config.get("api_key", "")
-        client = BungieClient(api_key=api_key)
-
+    @d2.command("search")
+    async def d2_search(self, event: AstrMessageEvent, bungie_name: str):
+        """搜索 BungieName，例如：/d2 search Yaochien#2399。"""
         try:
-            data = await client.search_player_by_bungie_name(
-                display_name=display_name,
-                display_name_code=display_name_code,
+            accounts = await self.service.search_accounts(bungie_name)
+            yield event.plain_result(format_account_list(accounts))
+        except DestinyError as error:
+            yield event.plain_result(f"搜索失败：{error}")
+        except Exception:
+            logger.exception("Destiny 2 player search failed unexpectedly")
+            yield event.plain_result("搜索失败：插件遇到了未预期的错误，请查看 AstrBot 日志。")
+
+    @d2.command("bind")
+    async def d2_bind(self, event: AstrMessageEvent, bungie_name: str):
+        """绑定当前用户的 Destiny 2 账号。"""
+        try:
+            account = await self.service.bind(self._user_key(event), bungie_name)
+            yield event.plain_result(
+                f"绑定成功：{account.bungie_name}\n平台：{account.platform_name}"
             )
-        except BungieAPIError as error:
+        except DestinyError as error:
+            yield event.plain_result(f"绑定失败：{error}")
+        except Exception:
+            logger.exception("Destiny 2 account binding failed unexpectedly")
+            yield event.plain_result("绑定失败：插件遇到了未预期的错误，请查看 AstrBot 日志。")
+
+    @d2.command("unbind")
+    async def d2_unbind(self, event: AstrMessageEvent):
+        """解除当前用户的 Destiny 2 账号绑定。"""
+        try:
+            removed = await self.service.unbind(self._user_key(event))
+            message = "解绑成功。" if removed else "你还没有绑定 Destiny 2 账号。"
+            yield event.plain_result(message)
+        except DestinyError as error:
+            yield event.plain_result(f"解绑失败：{error}")
+        except Exception:
+            logger.exception("Destiny 2 account unbinding failed unexpectedly")
+            yield event.plain_result("解绑失败：插件遇到了未预期的错误，请查看 AstrBot 日志。")
+
+    @d2.command("profile")
+    async def d2_profile(self, event: AstrMessageEvent, bungie_name: str = ""):
+        """查询角色资料；省略 BungieName 时查询已绑定账号。"""
+        try:
+            profile = await self.service.get_profile(self._user_key(event), bungie_name or None)
+            yield event.plain_result(format_profile(profile))
+        except DestinyError as error:
             yield event.plain_result(f"查询失败：{error}")
-            return
+        except Exception:
+            logger.exception("Destiny 2 profile query failed unexpectedly")
+            yield event.plain_result("查询失败：插件遇到了未预期的错误，请查看 AstrBot 日志。")
 
-        players = data.get("Response", [])
-
-        if not players:
-            yield event.plain_result(f"没有找到玩家：{bungie_name}")
-            return
-
-        lines = [f"找到 {len(players)} 个匹配玩家："]
-
-        for index, player in enumerate(players, start=1):
-            name = player.get("bungieGlobalDisplayName") or player.get("displayName", "未知")
-            code = player.get("bungieGlobalDisplayNameCode")
-            membership_type = player.get("membershipType")
-            membership_id = player.get("membershipId")
-            platform_name = MEMBERSHIP_TYPE_NAMES.get(membership_type, "未知平台")
-
-            if code is not None:
-                full_name = f"{name}#{code}"
-            else:
-                full_name = name
-
-            lines.append(
-                f"{index}. {full_name}\n"
-                f"   平台：{platform_name} ({membership_type})\n"
-                f"   membershipId: {membership_id}"
-            )
-
-        yield event.plain_result("\n".join(lines))
-    @filter.command("d2")
-    async def d2(self, event: AstrMessageEvent):
-        raw_message = event.message_str.strip()
-        parts = raw_message.split(maxsplit=1)
-
-        if len(parts) < 2:
-             yield event.plain_result("你可以这样问：/d2 查一下 Yaochien#2399")
-             return
-
-        user_text = parts[1].strip()
-        parsed = parse_intent(user_text)
-
-        if parsed["intent"] == "unknown":
-           yield event.plain_result(f"我还没听懂：{parsed['reason']}")
-           return
-        
-        if parsed["intent"] == "profile_self":
-            user_id = event.get_sender_id()
-            binding = self.storage.get_binding(str(user_id))
-
-            if not binding:
-                yield event.plain_result("你还没有绑定 Destiny 2 账号。先用：/d2bind 玩家名#数字")
-                return
-
-            api_key = self.config.get("api_key", "")
-            client = BungieClient(api_key=api_key)
-
-            bungie_name = binding.get("bungie_name", "已绑定账号")
-            membership_type = binding.get("membership_type")
-            membership_id = binding.get("membership_id")
-            platform_name = binding.get("platform_name", "未知平台")
-
-            try:
-                profile_data = await client.get_profile(
-                    membership_type=membership_type,
-                    membership_id=membership_id,
-                )
-            except BungieAPIError as error:
-                yield event.plain_result(f"查询角色失败：{error}")
-                return
-
-            response = profile_data.get("Response", {})
-            characters_data = response.get("characters", {}).get("data", {})
-
-            if not characters_data:
-                yield event.plain_result(f"找到了绑定账号，但没有读取到角色数据：{bungie_name}")
-                return
-
-            lines = [
-                f"{bungie_name}",
-                f"平台：{platform_name} ({membership_type})",
-                f"角色数：{len(characters_data)}",
-                "",
-            ]
-
-            for index, character in enumerate(characters_data.values(), start=1):
-                class_type = character.get("classType")
-                race_type = character.get("raceType")
-                gender_type = character.get("genderType")
-                light = character.get("light", "未知")
-                date_last_played = character.get("dateLastPlayed", "未知")
-
-                class_name = CLASS_TYPE_NAMES.get(class_type, "未知职业")
-                race_name = RACE_TYPE_NAMES.get(race_type, "未知种族")
-                gender_name = GENDER_TYPE_NAMES.get(gender_type, "未知性别")
-
-                lines.append(
-                    f"{index}. {class_name} / {race_name} / {gender_name}\n"
-                    f"   光等：{light}\n"
-                    f"   最后游玩：{date_last_played}"
-                )
-
-            yield event.plain_result("\n".join(lines))
-            return
-
-        if parsed["intent"] == "profile":
-          bungie_name = parsed["bungie_name"]
-
-          try:
-             display_name, display_name_code = self._parse_bungie_name(bungie_name)
-          except ValueError as error:
-                yield event.plain_result(f"格式不对：{error}")
-                return
-
-          api_key = self.config.get("api_key", "")
-          client = BungieClient(api_key=api_key)
-
-          try:
-              search_data = await client.search_player_by_bungie_name(
-                  display_name=display_name,
-                  display_name_code=display_name_code,
-              )
-          except BungieAPIError as error:
-              yield event.plain_result(f"查询玩家失败：{error}")
-              return
-
-          players = search_data.get("Response", [])
-
-          if not players:
-             yield event.plain_result(f"没有找到玩家：{bungie_name}")
-             return
-
-          player = players[0]
-          membership_type = player.get("membershipType")
-          membership_id = player.get("membershipId")
-          platform_name = MEMBERSHIP_TYPE_NAMES.get(membership_type, "未知平台")
-
-          try:
-              profile_data = await client.get_profile(
-                 membership_type=membership_type,
-                 membership_id=membership_id,
-          )
-          except BungieAPIError as error:
-              yield event.plain_result(f"查询角色失败：{error}")
-              return
-
-          response = profile_data.get("Response", {})
-          characters_data = response.get("characters", {}).get("data", {})
-
-          if not characters_data:
-             yield event.plain_result(f"找到了玩家，但没有读取到角色数据：{bungie_name}")
-             return
-
-          lines = [
-              f"{bungie_name}",
-              f"平台：{platform_name} ({membership_type})",
-              f"角色数：{len(characters_data)}",
-              "",
-          ]
-
-          for index, character in enumerate(characters_data.values(), start=1):
-              class_type = character.get("classType")
-              race_type = character.get("raceType")
-              gender_type = character.get("genderType")
-              light = character.get("light", "未知")
-              date_last_played = character.get("dateLastPlayed", "未知")
-
-              class_name = CLASS_TYPE_NAMES.get(class_type, "未知职业")
-              race_name = RACE_TYPE_NAMES.get(race_type, "未知种族")
-              gender_name = GENDER_TYPE_NAMES.get(gender_type, "未知性别")
-
-              lines.append(
-                  f"{index}. {class_name} / {race_name} / {gender_name}\n"
-                  f"   光等：{light}\n"
-                  f"   最后游玩：{date_last_played}"
-              )
-
-          yield event.plain_result("\n".join(lines))
-          return
-
-        if parsed["intent"] == "search_player":
-           bungie_name = parsed["bungie_name"]
-
-           try:
-               display_name, display_name_code = self._parse_bungie_name(bungie_name)
-           except ValueError as error:
-               yield event.plain_result(f"格式不对：{error}")
-               return
-
-           api_key = self.config.get("api_key", "")
-           client = BungieClient(api_key=api_key)
-
-           try:
-               data = await client.search_player_by_bungie_name(
-            display_name=display_name,
-            display_name_code=display_name_code,
-        )
-           except BungieAPIError as error:
-               yield event.plain_result(f"查询失败：{error}")
-               return
-
-           players = data.get("Response", [])
-
-        if not players:
-           yield event.plain_result(f"没有找到玩家：{bungie_name}")
-           return
-
-        lines = [f"找到 {len(players)} 个匹配玩家："]
-
-        for index, player in enumerate(players, start=1):
-            name = player.get("bungieGlobalDisplayName") or player.get("displayName", "未知")
-            code = player.get("bungieGlobalDisplayNameCode")
-            membership_type = player.get("membershipType")
-            membership_id = player.get("membershipId")
-            platform_name = MEMBERSHIP_TYPE_NAMES.get(membership_type, "未知平台")
-
-            if code is not None:
-               full_name = f"{name}#{code}"
-            else:
-               full_name = name
-
-            lines.append(
-                f"{index}. {full_name}\n"
-                f"   平台：{platform_name} ({membership_type})\n"
-                f"   membershipId: {membership_id}"
-            )
-
-        yield event.plain_result("\n".join(lines))
-        return
-
-    @filter.command("d2bind")
-    async def d2bind(self, event: AstrMessageEvent):
-        raw_message = event.message_str.strip()
-        parts = raw_message.split(maxsplit=1)
-
-        if len(parts) < 2:
-            yield event.plain_result("用法：/d2bind 玩家名#数字")
-            return
-
-        user_id = event.get_sender_id()
-        bungie_name = parts[1].strip()
-
+    @d2.command("career")
+    async def d2_career(self, event: AstrMessageEvent, bungie_name: str = ""):
+        """查询生涯时长；省略 BungieName 时查询已绑定账号。"""
         try:
-            display_name, display_name_code = self._parse_bungie_name(bungie_name)
-        except ValueError as error:
-            yield event.plain_result(f"格式不对：{error}")
-            return
-
-        api_key = self.config.get("api_key", "")
-        client = BungieClient(api_key=api_key)
-
-        try:
-            data = await client.search_player_by_bungie_name(
-                display_name=display_name,
-                display_name_code=display_name_code,
-            )
-        except BungieAPIError as error:
+            career = await self.service.get_career(self._user_key(event), bungie_name or None)
+            yield event.plain_result(format_career(career))
+        except DestinyError as error:
             yield event.plain_result(f"查询失败：{error}")
-            return
+        except Exception:
+            logger.exception("Destiny 2 career query failed unexpectedly")
+            yield event.plain_result("查询失败：插件遇到了未预期的错误，请查看 AstrBot 日志。")
 
-        players = data.get("Response", [])
+    @staticmethod
+    def _user_key(event: AstrMessageEvent) -> str:
+        sender_id = str(event.get_sender_id())
+        get_platform_name = getattr(event, "get_platform_name", None)
+        if callable(get_platform_name):
+            return f"{get_platform_name() or 'unknown'}:{sender_id}"
+        return sender_id
 
-        if not players:
-            yield event.plain_result(f"没有找到玩家：{bungie_name}")
-            return
-
-        player = players[0]
-        membership_type = player.get("membershipType")
-        membership_id = player.get("membershipId")
-        platform_name = MEMBERSHIP_TYPE_NAMES.get(membership_type, "未知平台")
-
-        binding = {
-            "bungie_name": bungie_name,
-            "membership_type": membership_type,
-            "membership_id": membership_id,
-            "platform_name": platform_name,
-        }
-
-        self.storage.set_binding(str(user_id), binding)
-
-        yield event.plain_result(
-            f"绑定成功：{bungie_name}\n"
-            f"平台：{platform_name} ({membership_type})\n"
-            f"membershipId：{membership_id}"
-        )
+    async def terminate(self):
+        """释放插件持有的网络连接。"""
+        await self.client.close()

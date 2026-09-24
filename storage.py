@@ -1,40 +1,66 @@
+import asyncio
 import json
 from pathlib import Path
+from typing import Any
+
+from .errors import StorageError
+from .models import DestinyAccount
 
 
-class JsonStorage:
-    def __init__(self, file_path: str):
-        self.file_path = Path(file_path)
+class JsonBindingRepository:
+    """使用单进程异步锁和原子替换保存用户绑定。"""
 
-    def _load_all(self) -> dict:
+    def __init__(self, file_path: Path):
+        self.file_path = file_path
+        self._lock = asyncio.Lock()
+
+    async def get(self, user_key: str) -> DestinyAccount | None:
+        async with self._lock:
+            data = self._load()
+            raw = data["bindings"].get(user_key)
+            if raw is None:
+                return None
+            try:
+                return DestinyAccount.from_dict(raw)
+            except (KeyError, TypeError, ValueError) as error:
+                raise StorageError("账号绑定数据格式错误，请先解绑后重新绑定。") from error
+
+    async def set(self, user_key: str, account: DestinyAccount) -> None:
+        async with self._lock:
+            data = self._load()
+            data["bindings"][user_key] = account.to_dict()
+            self._save(data)
+
+    async def delete(self, user_key: str) -> bool:
+        async with self._lock:
+            data = self._load()
+            removed = data["bindings"].pop(user_key, None) is not None
+            if removed:
+                self._save(data)
+            return removed
+
+    def _load(self) -> dict[str, Any]:
         if not self.file_path.exists():
-            return {}
+            return {"version": 1, "bindings": {}}
+        try:
+            text = self.file_path.read_text(encoding="utf-8")
+            raw = json.loads(text) if text.strip() else {}
+        except (OSError, json.JSONDecodeError) as error:
+            raise StorageError("无法读取账号绑定数据，请检查插件数据文件。") from error
 
-        text = self.file_path.read_text(encoding="utf-8")
+        if not isinstance(raw, dict):
+            raise StorageError("账号绑定数据格式错误。")
+        if "bindings" not in raw:
+            raw = {"version": 1, "bindings": raw}
+        if not isinstance(raw.get("bindings"), dict):
+            raise StorageError("账号绑定数据格式错误。")
+        return raw
 
-        if not text.strip():
-            return {}
-
-        return json.loads(text)
-
-    def _save_all(self, data: dict):
-        self.file_path.parent.mkdir(parents=True, exist_ok=True)
-
-        text = json.dumps(data, ensure_ascii=False, indent=2)
-        self.file_path.write_text(text, encoding="utf-8")
-
-    def get_binding(self, user_id: str):
-        data = self._load_all()
-        return data.get(user_id)
-
-    def set_binding(self, user_id: str, binding: dict):
-        data = self._load_all()
-        data[user_id] = binding
-        self._save_all(data)
-
-    def delete_binding(self, user_id: str):
-        data = self._load_all()
-
-        if user_id in data:
-            del data[user_id]
-            self._save_all(data)
+    def _save(self, data: dict[str, Any]) -> None:
+        try:
+            self.file_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.file_path.with_suffix(self.file_path.suffix + ".tmp")
+            temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            temporary.replace(self.file_path)
+        except OSError as error:
+            raise StorageError("无法保存账号绑定数据，请检查数据目录权限。") from error

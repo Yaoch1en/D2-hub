@@ -1,0 +1,7 @@
+name: astrbot_plugin_destiny2
+display_name: Destiny 2 查询助手
+desc: 在 AstrBot 中查询 Destiny 2 玩家、角色资料和生涯时长。
+version: 1.0.0
+author: yaochien
+repo: ""
+astrbot_version: ">=4.9.2"
